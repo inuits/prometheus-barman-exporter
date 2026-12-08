@@ -4,13 +4,16 @@ import argparse
 import time
 import json
 import shutil
+import logging
 import threading
 import prometheus_client
 from prometheus_client import core
 from datetime import datetime
 
-BARMAN_EXPORTER_VERSION = '1.0.10'
+BARMAN_EXPORTER_VERSION = '1.0.11'
 sys.tracebacklimit = 0
+
+log = logging.getLogger('barman_exporter')
 
 try:
     from sh import barman as barman_cli
@@ -19,21 +22,26 @@ except ImportError as e:
 
 
 class Barman:
-    def __init__(self):
+    def __init__(self, timeout=None):
+        self.timeout = timeout
         self.check_barman_version()
 
     def diagnose(self):
         return self.cli('diagnose')
 
-    def home_directory(self):
+    def home_directory(self, diagnose=None):
         try:
-            return self.diagnose()['global']['config']['barman_home']
+            if diagnose is None:
+                diagnose = self.diagnose()
+            return diagnose['global']['config']['barman_home']
         except Exception:
             return '/var/lib/barman'
 
-    def version_value(self):
+    def version_value(self, diagnose=None):
         try:
-            return self.diagnose()['global']['system_info']['barman_ver']
+            if diagnose is None:
+                diagnose = self.diagnose()
+            return diagnose['global']['system_info']['barman_ver']
         except Exception:
             return self.version()
 
@@ -42,14 +50,18 @@ class Barman:
         if barman_version < (2, 9):
             raise ValueError("Barman version 2.9+ required")
 
-    @staticmethod
-    def cli(*args, **kwargs):
+    def cli(self, *args, **kwargs):
+        if self.timeout:
+            kwargs.setdefault('_timeout', self.timeout)
         output = barman_cli('-f', 'json', *args, **kwargs)
         output = json.loads(str(output))
         return output
 
     def version(self):
-        version = barman_cli('-v', _err_to_out=True).split()
+        kwargs = {'_err_to_out': True}
+        if getattr(self, 'timeout', None):
+            kwargs['_timeout'] = self.timeout
+        version = str(barman_cli('-v', **kwargs)).split()
         return version[0]
 
     def servers(self):
@@ -99,6 +111,7 @@ class BarmanCollector:
     def __init__(self, barman, servers):
         self.barman = barman
         self.servers = servers
+        self.collect_errors = 0
         self.collectors = dict(
             barman_version_info=core.GaugeMetricFamily(
                 'barman_version_info', "Barman version information",
@@ -166,25 +179,48 @@ class BarmanCollector:
         )
 
     def collect(self):
-        self.collect_barman_version_info()
-        self.collect_barman_home_filesystem_metrics(self.barman.home_directory())
+        # `barman diagnose` is expensive (it also shells out to lsb_release,
+        # ssh -V, ... and inspects every server), so run it once per cycle.
+        try:
+            diagnose = self.barman.diagnose()
+        except Exception as e:
+            log.warning("barman diagnose failed: %s", e)
+            diagnose = {}
+
+        self.collect_barman_version_info(diagnose)
+        try:
+            self.collect_barman_home_filesystem_metrics(
+                self.barman.home_directory(diagnose))
+        except Exception as e:
+            log.warning("Unable to stat barman home: %s", e)
 
         for server_name in self.barman_servers():
-            barman_server = BarmanServer(self.barman, server_name)
-            self.collect_first_backup(barman_server)
-            self.collect_last_backup(barman_server)
-            self.collect_backups_total(barman_server)
-            self.collect_backups_failed(barman_server)
-            self.collect_backups_by_type_total(barman_server)
-            self.collect_server_status_flags(barman_server)
-            self.collect_last_backup_copy_time(barman_server)
-            self.collect_barman_backup_size(barman_server)
-            self.collect_barman_backup_wal_size(barman_server)
-            self.collect_barman_up(barman_server)
-            self.collect_barman_metrics_update(barman_server)
+            try:
+                self.collect_server(server_name)
+            except Exception as e:
+                # One broken server must not prevent the others from updating.
+                # Its barman_metrics_update is not refreshed, so it goes stale.
+                self.collect_errors += 1
+                log.error("Collecting metrics for server %s failed: %r",
+                          server_name, e)
 
         for collector in self.collectors.values():
             yield collector
+
+    def collect_server(self, server_name):
+        barman_server = BarmanServer(self.barman, server_name)
+        backup_details = self.backup_details(barman_server)
+        self.collect_first_backup(barman_server)
+        self.collect_last_backup(barman_server)
+        self.collect_backups_total(barman_server)
+        self.collect_backups_failed(barman_server)
+        self.collect_backups_by_type_total(barman_server)
+        self.collect_server_status_flags(barman_server)
+        self.collect_last_backup_copy_time(barman_server, backup_details)
+        self.collect_barman_backup_size(barman_server, backup_details)
+        self.collect_barman_backup_wal_size(barman_server, backup_details)
+        self.collect_barman_up(barman_server)
+        self.collect_barman_metrics_update(barman_server)
 
     def barman_servers(self):
         if self.servers[0] == "all":
@@ -192,9 +228,13 @@ class BarmanCollector:
         else:
             return self.servers
 
-    def collect_barman_version_info(self):
-        self.collectors['barman_version_info'].add_metric(
-            [self.barman.version_value()], 1)
+    def collect_barman_version_info(self, diagnose=None):
+        try:
+            version = self.barman.version_value(diagnose)
+        except Exception as e:
+            log.warning("Unable to determine barman version: %s", e)
+            return
+        self.collectors['barman_version_info'].add_metric([version], 1)
 
     def collect_barman_home_filesystem_metrics(self, path):
         stats = os.statvfs(path)
@@ -273,18 +313,23 @@ class BarmanCollector:
                 details[backup['backup_id']] = {}
         return details
 
-    def collect_last_backup_copy_time(self, barman_server):
+    def collect_last_backup_copy_time(self, barman_server, backup_details=None):
         last_backup_copy_time = 0
         if len(barman_server.backups_done) > 0:
             backup_id = barman_server.backups_done[0]['backup_id']
-            last_backup = barman_server.backup(backup_id)
-            last_backup_copy_time = last_backup['base_backup_information']['copy_time_seconds']
+            if backup_details is not None and backup_details.get(backup_id):
+                last_backup = backup_details[backup_id]
+            else:
+                last_backup = barman_server.backup(backup_id)
+            last_backup_copy_time = last_backup.get(
+                'base_backup_information', {}).get('copy_time_seconds', 0)
 
         self.collectors['barman_last_backup_copy_time'].add_metric(
             [barman_server.name], last_backup_copy_time)
 
-    def collect_barman_backup_size(self, barman_server):
-        backup_details = self.backup_details(barman_server)
+    def collect_barman_backup_size(self, barman_server, backup_details=None):
+        if backup_details is None:
+            backup_details = self.backup_details(barman_server)
         for number, backup in enumerate(barman_server.backups_done, 1):
             backup_type = backup_details.get(backup['backup_id'], {}).get(
                 'backup_type', 'unknown')
@@ -292,8 +337,9 @@ class BarmanCollector:
                 [barman_server.name, str(number), backup_type],
                 backup['size_bytes'])
 
-    def collect_barman_backup_wal_size(self, barman_server):
-        backup_details = self.backup_details(barman_server)
+    def collect_barman_backup_wal_size(self, barman_server, backup_details=None):
+        if backup_details is None:
+            backup_details = self.backup_details(barman_server)
         for number, backup in enumerate(barman_server.backups_done, 1):
             backup_type = backup_details.get(backup['backup_id'], {}).get(
                 'backup_type', 'unknown')
@@ -317,6 +363,10 @@ class BarmanCollectorCache:
         self.servers = servers
         self.cache_time = cache_time
         self._collect = []
+        self._last_success = 0
+        self._last_success_time = 0
+        self._duration = 0
+        self._errors_total = 0
         self.start_collect_thread()
 
     def start_collect_thread(self):
@@ -325,17 +375,57 @@ class BarmanCollectorCache:
         t.start()
 
     def collect_loop(self):
+        # Never let an exception escape: previously a single failing barman
+        # call killed this thread silently and the exporter kept serving the
+        # last cached metrics forever (stale barman_metrics_update).
         while True:
-            barman_collector = BarmanCollector(self.barman, self.servers)
-            self._collect = list(barman_collector.collect())
+            started = time.time()
+            success = 0
+            errors = 1
+            try:
+                barman_collector = BarmanCollector(self.barman, self.servers)
+                self._collect = list(barman_collector.collect())
+                errors = barman_collector.collect_errors
+                success = 1 if errors == 0 else 0
+            except Exception as e:
+                log.exception("Collecting barman metrics failed: %r", e)
+
+            self._errors_total += errors
+            self._last_success = success
+            self._duration = time.time() - started
+            if success:
+                self._last_success_time = time.time()
+
             time.sleep(self.cache_time)
 
+    def exporter_metrics(self):
+        up = core.GaugeMetricFamily(
+            'barman_exporter_last_collect_success',
+            "Whether the last barman collect cycle succeeded for all servers")
+        up.add_metric([], self._last_success)
+        last = core.GaugeMetricFamily(
+            'barman_exporter_last_collect_success_timestamp',
+            "Timestamp of the last fully successful barman collect cycle")
+        last.add_metric([], self._last_success_time)
+        duration = core.GaugeMetricFamily(
+            'barman_exporter_collect_duration_seconds',
+            "Duration of the last barman collect cycle")
+        duration.add_metric([], self._duration)
+        errors = core.CounterMetricFamily(
+            'barman_exporter_collect_errors',
+            "Number of failed barman collect cycles or servers")
+        errors.add_metric([], self._errors_total)
+        return [up, last, duration, errors]
+
     def collect(self):
-        return self._collect
+        return list(self._collect) + self.exporter_metrics()
 
 
 def main():
     args = parse_args()
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s %(levelname)s %(name)s: %(message)s')
 
     if args.version:
         show_version()
@@ -364,6 +454,9 @@ def parse_args():
                         default='0644', help="Textfile mode")
     parser.add_argument('-c', '--cache-time', metavar='SECONDS', type=int,
                         default=3600, help='Number of seconds to cache barman output for')
+    parser.add_argument('-t', '--timeout', metavar='SECONDS', type=int,
+                        default=600,
+                        help='Timeout for a single barman command (0 disables)')
     parser.add_argument('-v', '--version', action='store_true', 
                         help='Show barman exporter version')
 
@@ -388,7 +481,7 @@ def show_version():
 
 
 def write_metrics_to_file(args):
-    registry = BarmanCollector(Barman(), args.servers)
+    registry = BarmanCollector(Barman(args.timeout), args.servers)
     prometheus_client.write_to_textfile(args.file, registry)
     shutil.chown(args.file, user=args.user, group=args.group)
     os.chmod(args.file, mode=int(args.mode, 8))
@@ -401,7 +494,7 @@ def start_exporter_service(args):
         raise ValueError("Incorrect '--listen-address' value: '{}'.".format(
             args.listen_address), "Use HOST:PORT.") from e
 
-    registry = BarmanCollectorCache(Barman(), args.servers, args.cache_time)
+    registry = BarmanCollectorCache(Barman(args.timeout), args.servers, args.cache_time)
     core.REGISTRY.register(registry)
 
     print("Listening on " + args.listen_address)
@@ -412,7 +505,7 @@ def start_exporter_service(args):
 
 
 def print_metrics_to_stdout(args):
-    registry = BarmanCollector(Barman(), args.servers)
+    registry = BarmanCollector(Barman(args.timeout), args.servers)
     print(prometheus_client.generate_latest(registry).decode())
 
 

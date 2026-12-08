@@ -70,3 +70,65 @@ def test_collect_adds_barman_home_filesystem_metrics(monkeypatch):
 
     family = collector.collectors["barman_home_free"]
     assert family.samples[0].value == 4000
+
+
+class FailingServerBarman(DummyBarman):
+    """Barman where one server's status call blows up."""
+
+    def servers(self):
+        return ["good", "broken"]
+
+    def server_status(self, server_name):
+        if server_name == "broken":
+            raise RuntimeError("ssh: not found")
+        return {"first_backup": None, "last_backup": None}
+
+    def server_check(self, server_name):
+        return {"ssh": 1}
+
+    def list_backup(self, server_name):
+        return [], []
+
+
+def test_one_failing_server_does_not_block_others(monkeypatch):
+    monkeypatch.setattr(exporter.os, "statvfs",
+                        lambda path: (_ for _ in ()).throw(OSError("nope")))
+    collector = exporter.BarmanCollector(FailingServerBarman(), ["all"])
+
+    families = {f.name: f for f in collector.collect()}
+
+    updated = {s.labels["server"] for s in families["barman_metrics_update"].samples}
+    assert updated == {"good"}
+    assert collector.collect_errors == 1
+
+
+def test_cache_loop_survives_exceptions(monkeypatch):
+    calls = []
+
+    class ExplodingCollector:
+        def __init__(self, *a):
+            pass
+
+        def collect(self):
+            calls.append(1)
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(exporter, "BarmanCollector", ExplodingCollector)
+    monkeypatch.setattr(exporter.BarmanCollectorCache,
+                        "start_collect_thread", lambda self: None)
+    cache = exporter.BarmanCollectorCache(DummyBarman(), ["all"], 0)
+
+    def stop_after_two(_):
+        if len(calls) >= 2:
+            raise SystemExit
+
+    monkeypatch.setattr(exporter.time, "sleep", stop_after_two)
+    try:
+        cache.collect_loop()
+    except SystemExit:
+        pass
+
+    assert len(calls) == 2
+    metrics = {f.name: f for f in cache.collect()}
+    assert metrics["barman_exporter_last_collect_success"].samples[0].value == 0
+    assert metrics["barman_exporter_collect_errors"].samples[0].value == 2

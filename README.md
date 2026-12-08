@@ -37,6 +37,8 @@ optional arguments:
   -m MODE, --mode MODE  Textfile mode (default: 0644)
   -c SECONDS, --cache-time SECONDS
                         Number of seconds to cache barman output for (default: 3600)
+  -t SECONDS, --timeout SECONDS
+                        Timeout for a single barman command (0 disables) (default: 600)
   -v, --version         Show barman exporter version (default: False)
   -f TEXTFILE_PATH, --file TEXTFILE_PATH
                         Save output to textfile (default: None)
@@ -122,7 +124,8 @@ scrape_configs:
 - `barman_up` shows all checks from `barman check SERVER_NAME`. Output `OK` is `1.0`, `FAILED` is `0.0`.
 - `barman_version_info` reports the Barman version discovered via `barman diagnose`.
 - `barman_home_*` metrics expose the filesystem size and inode usage of the configured Barman home directory.
-- `barman_metrics_update` shows a timestamp when the cached metrics were last refreshed.
+- `barman_metrics_update` shows a timestamp when the cached metrics were last refreshed for that server. If collecting a server fails, its timestamp is not refreshed, so `time() - barman_metrics_update > 2 * <cache-time>` is a good staleness alert.
+- `barman_exporter_last_collect_success`, `barman_exporter_last_collect_success_timestamp`, `barman_exporter_collect_duration_seconds` and `barman_exporter_collect_errors_total` describe the health of the background collect loop (service mode only).
 
 With `barman_last_backup` and `barman_first_backup` you can easily calculate when the latest backup was completed:
 
