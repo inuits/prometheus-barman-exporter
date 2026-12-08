@@ -99,6 +99,8 @@ If you don't want to use barman exporter as a service you can run it with `-f` a
 
 In this mode barman exporter does not require any Prometheus configuration because it uses **node-exporter** to parse the metrics from a textfile. Remember to use `--collector.textfile.directory` in `node-exporter` to define a directory with textfiles.
 
+If one or more servers fail to collect, the metrics of the other servers are still written, but `barman-exporter` exits with code `1` so cron or systemd notices the failure.
+
 ## Prometheus configuration
 
 Please note that `barman-exporter` is listing all backups which is quite heavy operation to perform and it takes some time. Barman exporter caches its results because execution every 5 seconds would be impossible.
@@ -113,8 +115,14 @@ scrape_configs:
 
 ## Metrics
 
-- `number=1` label indicates the newest backup.
-- `barman_backup_size` and `barman_backup_wal_size` now include a `backup_type` label and are emitted for each successful backup entry.
+- `barman_backup_size` and `barman_backup_wal_size` are emitted for each successful backup with a stable `backup_id` label (and `backup_type`). The former `number` label was removed because it pointed to a different backup after every new backup.
+- `barman_last_backup_size_bytes` and `barman_last_backup_wal_size_bytes` expose the size of the latest successful backup (replaces `number="1"`).
+- `barman_last_backup_duration_seconds` and `barman_last_backup_throughput_bytes` show how long the latest backup took (end - begin) and its copy throughput.
+- `barman_backups_by_status{status="..."}` counts backups per status (`DONE`, `FAILED`, `STARTED`, `WAITING_FOR_WALS`, ...). `DONE` and `FAILED` are always present.
+- `barman_last_failed_backup` is the start timestamp of the most recent failed backup.
+- `barman_check_ok` is `1` when all `barman check` checks of a server are OK.
+- `barman_wal_last_archived_timestamp` is the modification time of the newest WAL file in the barman archive (falls back to `xlog.db`). Works for both streaming and `archive_command`.
+- `barman_wal_archive_lag_segments` is the number of WAL segments between PostgreSQL's current WAL and the newest archived WAL. `1` is normal (the current segment is still being written). Assumes 16 MiB segments.
 - `barman_backups_total` includes both successful and failed backups.
 - `barman_backups_failed` exposes the number of failed backups.
 - `barman_backups_by_type_total{backup_type="..."}` shows the number of backups grouped by type.
@@ -138,13 +146,46 @@ time() - barman_last_backup{instance="$instance", server="$server"}
 ```
 # HELP barman_backup_size Size of available backups
 # TYPE barman_backup_size gauge
-barman_backup_size{backup_type="full",number="1",server="postgres-01"} 1.429365116108e+012
-barman_backup_size{backup_type="incremental",number="2",server="postgres-01"} 1.429365116108e+012
+barman_backup_size{backup_id="20261207T030023",backup_type="full",server="postgres-01"} 1.429365116108e+012
+barman_backup_size{backup_id="20261208T030012",backup_type="incremental",server="postgres-01"} 1.429365116108e+012
 
 # HELP barman_backup_wal_size WAL size of available backups
 # TYPE barman_backup_wal_size gauge
-barman_backup_wal_size{backup_type="full",number="1",server="postgres-01"} 1.94347270144e+011
-barman_backup_wal_size{backup_type="incremental",number="2",server="postgres-01"} 3.06553290752e+011
+barman_backup_wal_size{backup_id="20261207T030023",backup_type="full",server="postgres-01"} 1.94347270144e+011
+barman_backup_wal_size{backup_id="20261208T030012",backup_type="incremental",server="postgres-01"} 3.06553290752e+011
+
+# HELP barman_last_backup_size_bytes Size of the latest successful backup
+# TYPE barman_last_backup_size_bytes gauge
+barman_last_backup_size_bytes{backup_type="incremental",server="postgres-01"} 1.429365116108e+012
+
+# HELP barman_last_backup_duration_seconds Wall-clock duration (end - begin) of the latest successful backup
+# TYPE barman_last_backup_duration_seconds gauge
+barman_last_backup_duration_seconds{server="postgres-01"} 516.0
+
+# HELP barman_last_backup_throughput_bytes Copy throughput of the latest successful backup in bytes per second
+# TYPE barman_last_backup_throughput_bytes gauge
+barman_last_backup_throughput_bytes{server="postgres-01"} 9.1368179e+07
+
+# HELP barman_backups_by_status Number of backups by status (DONE, FAILED, STARTED, WAITING_FOR_WALS, ...)
+# TYPE barman_backups_by_status gauge
+barman_backups_by_status{server="postgres-01",status="DONE"} 8.0
+barman_backups_by_status{server="postgres-01",status="FAILED"} 1.0
+
+# HELP barman_last_failed_backup Start timestamp of the most recent failed backup
+# TYPE barman_last_failed_backup gauge
+barman_last_failed_backup{server="postgres-01"} 1.5621e+09
+
+# HELP barman_check_ok 1 if all `barman check` checks are OK for the server, else 0
+# TYPE barman_check_ok gauge
+barman_check_ok{server="postgres-01"} 1.0
+
+# HELP barman_wal_last_archived_timestamp Modification time of the newest WAL file in the barman archive
+# TYPE barman_wal_last_archived_timestamp gauge
+barman_wal_last_archived_timestamp{server="postgres-01"} 1.562537950e+09
+
+# HELP barman_wal_archive_lag_segments WAL segments between PostgreSQL's current WAL and the newest archived WAL (1 is normal)
+# TYPE barman_wal_archive_lag_segments gauge
+barman_wal_archive_lag_segments{server="postgres-01"} 1.0
 
 # HELP barman_backups_total Total number of backups
 # TYPE barman_backups_total gauge

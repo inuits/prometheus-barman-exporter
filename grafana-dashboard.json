@@ -1220,7 +1220,7 @@
       "steppedLine": false,
       "targets": [
         {
-          "expr": "barman_backup_size{instance=~\"$instance.*\", server=\"$server\", number=\"1\"}",
+          "expr": "barman_last_backup_size_bytes{instance=~\"$instance.*\", server=\"$server\"}",
           "format": "time_series",
           "hide": false,
           "interval": "15m",
@@ -1229,7 +1229,7 @@
           "refId": "A"
         },
         {
-          "expr": "barman_backup_wal_size{instance=~\"$instance.*\", server=\"$server\", number=\"1\"}",
+          "expr": "barman_last_backup_wal_size_bytes{instance=~\"$instance.*\", server=\"$server\"}",
           "format": "time_series",
           "interval": "15m",
           "intervalFactor": 1,

@@ -10,7 +10,7 @@ import prometheus_client
 from prometheus_client import core
 from datetime import datetime
 
-BARMAN_EXPORTER_VERSION = '1.0.11'
+BARMAN_EXPORTER_VERSION = '1.1.0'
 sys.tracebacklimit = 0
 
 log = logging.getLogger('barman_exporter')
@@ -79,12 +79,16 @@ class Barman:
                  v in check[server_name].items()}
         return check
 
+    def list_backups(self, server_name):
+        """All backups of a server (any status), as returned by barman."""
+        return self.cli('list-backup', server_name)[server_name]
+
     def list_backup(self, server_name):
-        backups = self.cli('list-backup', server_name)
-        backups_done = [backup for backup in backups[server_name]
+        backups = self.list_backups(server_name)
+        backups_done = [backup for backup in backups
                         if backup['status'] == 'DONE']
         backups_failed = [
-            backup for backup in backups[server_name] if backup['status'] == 'FAILED']
+            backup for backup in backups if backup['status'] == 'FAILED']
         return backups_done, backups_failed
 
     def show_backup(self, server_name, backup_id):
@@ -99,11 +103,39 @@ class BarmanServer:
         self.name = server_name
         self.status = barman.server_status(server_name)
         self.checks = barman.server_check(server_name)
-        self.backups_done, self.backups_failed = barman.list_backup(
-            server_name)
+        self.backups = barman.list_backups(server_name)
+        # barman lists backups newest first; sort explicitly to be safe
+        # (backup ids are timestamps, so they sort chronologically).
+        self.backups.sort(key=lambda b: b.get('backup_id', ''), reverse=True)
+        self.backups_done = [b for b in self.backups if b['status'] == 'DONE']
+        self.backups_failed = [b for b in self.backups if b['status'] == 'FAILED']
 
     def backup(self, backup_id):
         return self.barman.show_backup(self.name, backup_id)
+
+
+def parse_backup_id(value):
+    """Convert a barman backup id (YYYYMMDDTHHMMSS, local time) to epoch."""
+    if not value or value == 'None':
+        return None
+    try:
+        return int(datetime.strptime(value, "%Y%m%dT%H%M%S").timestamp())
+    except ValueError:
+        return None
+
+
+def wal_segment_number(wal_name, segment_size=16 * 1024 * 1024):
+    """Return (timeline, absolute segment number) of a WAL file name."""
+    if not wal_name or len(wal_name) < 24:
+        return None
+    try:
+        timeline = int(wal_name[0:8], 16)
+        log_id = int(wal_name[8:16], 16)
+        seg_id = int(wal_name[16:24], 16)
+    except ValueError:
+        return None
+    segments_per_log = 0x100000000 // segment_size
+    return timeline, log_id * segments_per_log + seg_id
 
 
 class BarmanCollector:
@@ -133,10 +165,47 @@ class BarmanCollector:
                 "Free inodes on the Barman home filesystem"),
             barman_backup_size=core.GaugeMetricFamily(
                 'barman_backup_size', "Size of available backups",
-                labels=['server', 'number', 'backup_type']),
+                labels=['server', 'backup_id', 'backup_type']),
             barman_backup_wal_size=core.GaugeMetricFamily(
                 'barman_backup_wal_size', "WAL size of available backups",
-                labels=['server', 'number', 'backup_type']),
+                labels=['server', 'backup_id', 'backup_type']),
+            barman_last_backup_size_bytes=core.GaugeMetricFamily(
+                'barman_last_backup_size_bytes',
+                "Size of the latest successful backup",
+                labels=['server', 'backup_type']),
+            barman_last_backup_wal_size_bytes=core.GaugeMetricFamily(
+                'barman_last_backup_wal_size_bytes',
+                "WAL size of the latest successful backup",
+                labels=['server', 'backup_type']),
+            barman_last_backup_duration_seconds=core.GaugeMetricFamily(
+                'barman_last_backup_duration_seconds',
+                "Wall-clock duration (end - begin) of the latest successful backup",
+                labels=['server']),
+            barman_last_backup_throughput_bytes=core.GaugeMetricFamily(
+                'barman_last_backup_throughput_bytes',
+                "Copy throughput of the latest successful backup in bytes per second",
+                labels=['server']),
+            barman_backups_by_status=core.GaugeMetricFamily(
+                'barman_backups_by_status',
+                "Number of backups by status (DONE, FAILED, STARTED, WAITING_FOR_WALS, ...)",
+                labels=['server', 'status']),
+            barman_last_failed_backup=core.GaugeMetricFamily(
+                'barman_last_failed_backup',
+                "Start timestamp of the most recent failed backup",
+                labels=['server']),
+            barman_check_ok=core.GaugeMetricFamily(
+                'barman_check_ok',
+                "1 if all `barman check` checks are OK for the server, else 0",
+                labels=['server']),
+            barman_wal_last_archived_timestamp=core.GaugeMetricFamily(
+                'barman_wal_last_archived_timestamp',
+                "Modification time of the newest WAL file in the barman archive",
+                labels=['server']),
+            barman_wal_archive_lag_segments=core.GaugeMetricFamily(
+                'barman_wal_archive_lag_segments',
+                "WAL segments between PostgreSQL's current WAL and the newest "
+                "archived WAL (1 is normal)",
+                labels=['server']),
             barman_backups_total=core.GaugeMetricFamily(
                 "barman_backups_total", "Total number of backups",
                 labels=["server"]),
@@ -188,15 +257,15 @@ class BarmanCollector:
             diagnose = {}
 
         self.collect_barman_version_info(diagnose)
+        barman_home = self.barman.home_directory(diagnose)
         try:
-            self.collect_barman_home_filesystem_metrics(
-                self.barman.home_directory(diagnose))
+            self.collect_barman_home_filesystem_metrics(barman_home)
         except Exception as e:
             log.warning("Unable to stat barman home: %s", e)
 
         for server_name in self.barman_servers():
             try:
-                self.collect_server(server_name)
+                self.collect_server(server_name, diagnose, barman_home)
             except Exception as e:
                 # One broken server must not prevent the others from updating.
                 # Its barman_metrics_update is not refreshed, so it goes stale.
@@ -207,7 +276,7 @@ class BarmanCollector:
         for collector in self.collectors.values():
             yield collector
 
-    def collect_server(self, server_name):
+    def collect_server(self, server_name, diagnose=None, barman_home='/var/lib/barman'):
         barman_server = BarmanServer(self.barman, server_name)
         backup_details = self.backup_details(barman_server)
         self.collect_first_backup(barman_server)
@@ -215,12 +284,25 @@ class BarmanCollector:
         self.collect_backups_total(barman_server)
         self.collect_backups_failed(barman_server)
         self.collect_backups_by_type_total(barman_server)
+        self.collect_backups_by_status(barman_server)
+        self.collect_last_failed_backup(barman_server)
         self.collect_server_status_flags(barman_server)
         self.collect_last_backup_copy_time(barman_server, backup_details)
+        self.collect_last_backup_details(barman_server, backup_details)
         self.collect_barman_backup_size(barman_server, backup_details)
         self.collect_barman_backup_wal_size(barman_server, backup_details)
+        self.collect_wal_archive(barman_server, backup_details,
+                                 self.server_config(diagnose, server_name),
+                                 barman_home)
         self.collect_barman_up(barman_server)
         self.collect_barman_metrics_update(barman_server)
+
+    @staticmethod
+    def server_config(diagnose, server_name):
+        try:
+            return diagnose['servers'][server_name].get('config', {}) or {}
+        except (KeyError, TypeError, AttributeError):
+            return {}
 
     def barman_servers(self):
         if self.servers[0] == "all":
@@ -252,18 +334,95 @@ class BarmanCollector:
         self.collectors['barman_home_free'].add_metric([], free_files)
 
     def collect_first_backup(self, barman_server):
-        if barman_server.status['first_backup'] and barman_server.status['first_backup'] != 'None':
-            first_backup = datetime.strptime(
-                barman_server.status['first_backup'], "%Y%m%dT%H%M%S")
+        first_backup = parse_backup_id(barman_server.status.get('first_backup'))
+        if first_backup is not None:
             self.collectors['barman_first_backup'].add_metric(
-                [barman_server.name], first_backup.strftime("%s"))
+                [barman_server.name], first_backup)
 
     def collect_last_backup(self, barman_server):
-        if barman_server.status['last_backup'] and barman_server.status['last_backup'] != 'None':
-            last_backup = datetime.strptime(
-                barman_server.status['last_backup'], "%Y%m%dT%H%M%S")
+        last_backup = parse_backup_id(barman_server.status.get('last_backup'))
+        if last_backup is not None:
             self.collectors['barman_last_backup'].add_metric(
-                [barman_server.name], last_backup.strftime("%s"))
+                [barman_server.name], last_backup)
+
+    def collect_backups_by_status(self, barman_server):
+        counts = {}
+        for backup in barman_server.backups:
+            status = backup.get('status', 'UNKNOWN')
+            counts[status] = counts.get(status, 0) + 1
+        # Always expose DONE and FAILED so alerts have a series to compare.
+        for status in ('DONE', 'FAILED'):
+            counts.setdefault(status, 0)
+        for status, count in counts.items():
+            self.collectors['barman_backups_by_status'].add_metric(
+                [barman_server.name, status], count)
+
+    def collect_last_failed_backup(self, barman_server):
+        for backup in barman_server.backups_failed:
+            timestamp = parse_backup_id(backup.get('backup_id'))
+            if timestamp is not None:
+                self.collectors['barman_last_failed_backup'].add_metric(
+                    [barman_server.name], timestamp)
+                return
+
+    def collect_last_backup_details(self, barman_server, backup_details):
+        if not barman_server.backups_done:
+            return
+        latest = barman_server.backups_done[0]
+        details = backup_details.get(latest['backup_id'], {}) or {}
+        backup_type = details.get('backup_type', 'unknown')
+
+        if 'size_bytes' in latest:
+            self.collectors['barman_last_backup_size_bytes'].add_metric(
+                [barman_server.name, backup_type], latest['size_bytes'])
+        if 'wal_size_bytes' in latest:
+            self.collectors['barman_last_backup_wal_size_bytes'].add_metric(
+                [barman_server.name, backup_type], latest['wal_size_bytes'])
+
+        info = details.get('base_backup_information', {}) or {}
+        try:
+            duration = (float(info['end_time_timestamp'])
+                        - float(info['begin_time_timestamp']))
+            self.collectors['barman_last_backup_duration_seconds'].add_metric(
+                [barman_server.name], duration)
+        except (KeyError, TypeError, ValueError):
+            pass
+        if info.get('throughput_bytes') is not None:
+            self.collectors['barman_last_backup_throughput_bytes'].add_metric(
+                [barman_server.name], info['throughput_bytes'])
+
+    def collect_wal_archive(self, barman_server, backup_details,
+                            server_config, barman_home):
+        # The newest archived WAL is reported in wal_information of the
+        # latest backup (`barman show-backup SERVER latest`).
+        last_wal = None
+        if barman_server.backups_done:
+            details = backup_details.get(
+                barman_server.backups_done[0]['backup_id'], {}) or {}
+            last_wal = (details.get('wal_information') or {}).get('last_available')
+        if not last_wal or last_wal == 'None':
+            return
+
+        wals_directory = server_config.get('wals_directory') or os.path.join(
+            barman_home, barman_server.name, 'wals')
+        for candidate in (os.path.join(wals_directory, last_wal[:16], last_wal),
+                          os.path.join(wals_directory, 'xlog.db')):
+            try:
+                mtime = os.stat(candidate).st_mtime
+            except OSError:
+                continue
+            self.collectors['barman_wal_last_archived_timestamp'].add_metric(
+                [barman_server.name], int(mtime))
+            break
+
+        # Assumes the default 16 MiB WAL segment size; with a custom
+        # --wal-segsize the lag is wrong only when crossing a log id boundary.
+        current = wal_segment_number(barman_server.status.get('current_xlog'))
+        archived = wal_segment_number(last_wal)
+        # Only comparable on the same timeline.
+        if current and archived and current[0] == archived[0]:
+            self.collectors['barman_wal_archive_lag_segments'].add_metric(
+                [barman_server.name], max(current[1] - archived[1], 0))
 
     def collect_backups_total(self, barman_server):
         self.collectors['barman_backups_total'].add_metric([barman_server.name], len(
@@ -330,27 +489,30 @@ class BarmanCollector:
     def collect_barman_backup_size(self, barman_server, backup_details=None):
         if backup_details is None:
             backup_details = self.backup_details(barman_server)
-        for number, backup in enumerate(barman_server.backups_done, 1):
+        for backup in barman_server.backups_done:
             backup_type = backup_details.get(backup['backup_id'], {}).get(
                 'backup_type', 'unknown')
             self.collectors['barman_backup_size'].add_metric(
-                [barman_server.name, str(number), backup_type],
+                [barman_server.name, backup['backup_id'], backup_type],
                 backup['size_bytes'])
 
     def collect_barman_backup_wal_size(self, barman_server, backup_details=None):
         if backup_details is None:
             backup_details = self.backup_details(barman_server)
-        for number, backup in enumerate(barman_server.backups_done, 1):
+        for backup in barman_server.backups_done:
             backup_type = backup_details.get(backup['backup_id'], {}).get(
                 'backup_type', 'unknown')
             self.collectors['barman_backup_wal_size'].add_metric(
-                [barman_server.name, str(number), backup_type],
+                [barman_server.name, backup['backup_id'], backup_type],
                 backup['wal_size_bytes'])
 
     def collect_barman_up(self, barman_server):
         for check_name, check_value in barman_server.checks.items():
             self.collectors['barman_up'].add_metric(
                 [barman_server.name, check_name], check_value)
+        all_ok = bool(barman_server.checks) and all(barman_server.checks.values())
+        self.collectors['barman_check_ok'].add_metric(
+            [barman_server.name], 1 if all_ok else 0)
 
     def collect_barman_metrics_update(self, barman_server):
         self.collectors['barman_metrics_update'].add_metric(
@@ -485,6 +647,15 @@ def write_metrics_to_file(args):
     prometheus_client.write_to_textfile(args.file, registry)
     shutil.chown(args.file, user=args.user, group=args.group)
     os.chmod(args.file, mode=int(args.mode, 8))
+    exit_on_collect_errors(registry)
+
+
+def exit_on_collect_errors(registry):
+    # The metrics of the healthy servers are still written/printed, but the
+    # exit code tells cron/systemd that at least one server failed.
+    if registry.collect_errors:
+        log.error("%d server(s) failed to collect", registry.collect_errors)
+        sys.exit(1)
 
 
 def start_exporter_service(args):
@@ -507,6 +678,7 @@ def start_exporter_service(args):
 def print_metrics_to_stdout(args):
     registry = BarmanCollector(Barman(args.timeout), args.servers)
     print(prometheus_client.generate_latest(registry).decode())
+    exit_on_collect_errors(registry)
 
 
 if __name__ == "__main__":
